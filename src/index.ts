@@ -1,4 +1,4 @@
-import axios, {Axios} from "axios";
+import axios, { AxiosInstance} from "axios";
 import axiosRetry from "axios-retry";
 import { createClient, RedisClientType } from "redis";
 import Logger from "pino";
@@ -15,7 +15,7 @@ axiosRetry(hClient, {
   retries: 3,
   retryDelay: axiosRetry.exponentialDelay,
   shouldResetTimeout: true,
-  retryCondition: (error) => {
+  retryCondition: (error: any) => {
     return (
       error.code === "ECONNABORTED" ||
       axiosRetry.isNetworkOrIdempotentRequestError(error) ||
@@ -27,7 +27,7 @@ axiosRetry(hClient, {
 interface IOptions {
   cache?: ICache;
   loggerLevel?: "debug" | "info" | "error" | "silent";
-  httpClient?: Axios;
+  httpClient?: AxiosInstance;
 }
 
 let redisClient: RedisClientType;
@@ -84,14 +84,19 @@ export default function getCRClient(options = opts): CentralRegistry {
   client = new CentralRegistry({
     clientId: config.clientId,
     url: config.baseUrl,
-    httpClient: finalOpts.httpClient,
-    cache: finalOpts.cache,
+    httpClient: finalOpts.httpClient!,
+    cache: finalOpts.cache!,
     tokenUrl: config.tokenUrl,
     username: config.username,
     password: config.password,
     logger,
     hardResetSecret: config.resetToken,
     secret: config.secret,
+    iop: {
+      issuerJwksUrl: config.issuerJwksUrl,
+      issuer: config.issuer,
+      audience: config.audience
+    }
   });
 
   // call get token to cache token

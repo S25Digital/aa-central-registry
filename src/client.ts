@@ -1,19 +1,27 @@
-import { Axios } from "axios";
+import { AxiosInstance } from "axios";
 import JWT, { JwtPayload } from "jsonwebtoken";
 import toPem from "rsa-pem-from-mod-exp";
 import { v4 } from "uuid";
 import { intervalToDuration, subDays } from "date-fns";
-import { EntityType } from "./enums";
+import { CR_ERRORCODES, EntityType } from "./enums";
 import { ICache } from "./cache";
 import { Logger } from "pino";
 
 import Config from "./config";
 import { createHash } from "crypto";
+import { HttpStatusCode } from "axios";
+import { is } from "date-fns/locale";
+import { request } from "http";
 
+interface IIOPOptions {
+  issuerJwksUrl?: string;
+  issuer?: string;
+  audience?: string;
+}
 interface ICentralRegistry {
   url: string;
   clientId: string;
-  httpClient: Axios;
+  httpClient: AxiosInstance;
   cache: ICache;
   tokenUrl: string;
   username: string;
@@ -21,23 +29,42 @@ interface ICentralRegistry {
   logger: Logger;
   hardResetSecret?: boolean;
   secret?: string;
+  iop?: IIOPOptions;
 }
 
 const key = `S25--CR--TOKEN--KEY--1000-${Config.clientId}`;
 const publicCacheKey = "S25--CR--PUBLIC--KEY--1001";
 const secretCacheKey = `S25--CR--SECRET--KEY--1003-${Config.clientId}`;
+const tokenLockKey = `S25--CR--TOKEN--LOCK--1002-${Config.clientId}`;
+const TOKEN_RETRY_INTERVAL_MS = 10 * 1000;
+const IOP_JWKS_TTL_MS = 3600 * 1000;
+const IOP_JWKS_REFETCH_MS = 60 * 1000;
+
+function tokenCacheTtl(expiresIn: number) {
+  const ttl = expiresIn > 7200 ? expiresIn - 3600 : expiresIn / 2;
+  return Math.max(Math.floor(ttl), 1);
+}
 
 class CentralRegistry {
   private readonly _baseUrl: string;
   private readonly _clientId: string;
-  private readonly _httpClient: Axios;
+  private readonly _httpClient: AxiosInstance;
   private readonly _cache: ICache;
   private readonly _tokenUrl: string;
   private readonly _username: string;
   private readonly _password: string;
   private readonly _hardResetSecret: boolean = false;
   private readonly _logger: Logger;
-  private readonly _secret: string;
+  private readonly _secret?: string;
+  private readonly _iop?: IIOPOptions;
+  // track in flight requets
+  private _pendingTokenRequest: Promise<any> | null = null;
+  private _tokenFailure?: { at: number; result: any };
+  private _lastToken?: { expiresAt: number; result: any };
+
+  private _iopJwks?: { keys: Record<string, any[]>; fetchedAt: number };
+  private _iopJwksAttemptAt = -Infinity;
+  private _iopJwksRequest?: Promise<Record<string, any>[]> | undefined;
 
   constructor(opts: ICentralRegistry) {
     this._baseUrl = opts.url;
@@ -50,14 +77,7 @@ class CentralRegistry {
     this._logger = opts.logger;
     this._hardResetSecret = opts.hardResetSecret ?? false;
     this._secret = opts.secret;
-
-    // reset any existing cached keys
-    this._resetKeys();
-  }
-
-  private async _resetKeys() {
-    await this._cache.remove(key);
-    await this._cache.remove(secretCacheKey);
+    this._iop = opts.iop ?? {};
   }
 
   private async _generateUserAuthToken() {
@@ -112,7 +132,7 @@ class CentralRegistry {
       });
 
       return res.data.secret;
-    } catch (err) {
+    } catch (err: any) {
       this._logger.debug({
         message: "error received while generating token",
         status: err?.response?.status ?? 0,
@@ -161,7 +181,7 @@ class CentralRegistry {
 
       secret = res.data.secret;
 
-      const { days } = intervalToDuration({
+      const { days = 0 } = intervalToDuration({
         start: new Date(),
         end: secretExpiry,
       });
@@ -176,7 +196,11 @@ class CentralRegistry {
         });
         secret = await this._resetSecret();
       }
-      await this._cache.set(secretCacheKey, secret, (days - 5) * 86400); // set for remaining days
+      await this._cache.set(
+        secretCacheKey,
+        secret,
+        Math.max((days - 5) * 86400, 3600),
+      ); // set for remaining days
     }
 
     this._logger.debug({
@@ -186,7 +210,7 @@ class CentralRegistry {
     return secret;
   }
 
-  private async _generateToken() {
+  private async _generateToken(retryAuth = true): Promise<Record<string, any>> {
     try {
       this._logger.debug({
         message: "Generating Entity Token",
@@ -212,18 +236,38 @@ class CentralRegistry {
         status: res.status,
         data: res.data,
       };
-    } catch (err) {
-      // reset keys
-      this._resetKeys();
+    } catch (err: any) {
+      const status = err?.response?.status ?? 0;
+      if (
+        status === HttpStatusCode.Unauthorized ||
+        status === HttpStatusCode.Forbidden
+      ) {
+        await this._cache.remove(key);
+        if (!this._secret) {
+          await this._cache.remove(secretCacheKey);
+          if (retryAuth) {
+            return this._generateToken(false);
+          }
+        }
+      }
 
       this._logger.debug({
         message: "error received while generating token",
         status: err?.response?.status ?? 0,
         error: err?.response?.data ?? err,
       });
+      const error = err?.response?.data ?? err;
+      const errorCode = this._secret
+        ? CR_ERRORCODES.MANUAL_SECRECT_REJECTED
+        : undefined;
       return Promise.reject({
         status: err?.response?.status,
-        error: err?.response?.data,
+        response: err?.response,
+        errorCode,
+        message: errorCode
+          ? "CR_SECRET WAS REJECTED. Update with curent secret and re-initialise the client"
+          : undefined,
+        error,
       });
     }
   }
@@ -248,7 +292,7 @@ class CentralRegistry {
         status: res.status,
         data: res.data,
       };
-    } catch (err) {
+    } catch (err: any) {
       this._logger.debug({
         message: "Error in fetching the entity",
       });
@@ -301,7 +345,7 @@ class CentralRegistry {
         JSON.stringify(resData),
       );
       return resData;
-    } catch (err) {
+    } catch (err: any) {
       this._logger.error({
         message: "Issue in fetching the public key",
         status: err?.response?.status,
@@ -315,33 +359,120 @@ class CentralRegistry {
   }
 
   public async getToken() {
+    let requested = false;
     try {
       const data = await this._cache.get(key);
       if (data) {
         return JSON.parse(data);
       }
-      const res = await this._generateToken();
-      const resData = {
-        status: res.status,
-        data: {
-          token: res.data.accessToken,
-          expiry: res.data.expiresIn,
-        },
-      };
-      await this._cache.set(key, JSON.stringify(resData));
-      return resData;
-    } catch (err) {
-      this._resetKeys();
+
+      // if request is in flight then dont make a new request
+      if (this._pendingTokenRequest) {
+        return await this._pendingTokenRequest;
+      }
+
+      // return the recent failure as is to avoid hammering the service
+      if (
+        this._tokenFailure &&
+        Date.now() - this._tokenFailure.at < TOKEN_RETRY_INTERVAL_MS
+      ) {
+        return this._unexpiredToken() ?? this._tokenFailure.result;
+      }
+
+      // take distributed lock if Redis cache is available
+      let acquiredLock = false;
+      if ((this._cache as any).setNX) {
+        acquiredLock = await (this._cache as any).setNX(
+          tokenLockKey,
+          "genertaing",
+          20,
+        );
+      } else {
+        acquiredLock = true;
+      }
+
+      if (acquiredLock) {
+        requested = true;
+        this._pendingTokenRequest = this._generateToken();
+
+        try {
+          const res = await this._pendingTokenRequest;
+          const resData = {
+            status: res.status,
+            data: {
+              token: res.data.accessToken,
+              expiry: res.data.expiresIn,
+            },
+          };
+          await this._cache.set(
+            key,
+            JSON.stringify(resData),
+            tokenCacheTtl(res.data.expiresIn ?? 86400),
+          );
+          this._tokenFailure = undefined;
+          this._lastToken = {
+            expiresAt: Date.now() + (res.data.expiresIn ?? 86400) * 1000,
+            result: resData,
+          };
+          return resData;
+        } finally {
+          this._pendingTokenRequest = null;
+          await this._cache.remove(tokenLockKey);
+        }
+      } else {
+        // return 429 as lock still holds
+        return {
+          status: HttpStatusCode.TooManyRequests,
+          erorrCode: CR_ERRORCODES.TOKEN_GENERATION_IN_PROGRESS,
+          error: "Token Generation in progress",
+          message: "Another instance is generating token. Retry with backoff",
+          retryAfter: 1,
+        };
+      }
+    } catch (err: any) {
+      const status = err?.response?.status ?? 0;
+
+      if (
+        status === HttpStatusCode.Unauthorized ||
+        status === HttpStatusCode.Forbidden
+      ) {
+        await this._cache.remove(key);
+        if (!this._secret) {
+          await this._cache.remove(secretCacheKey);
+        }
+      }
+      const isManualRejection =
+        Boolean(this._secret) &&
+        (status === HttpStatusCode.Unauthorized ||
+          status === HttpStatusCode.Forbidden);
+      const errorCode = isManualRejection
+        ? CR_ERRORCODES.MANUAL_SECRECT_REJECTED
+        : err?.errorCode;
       this._logger.error({
         message: "Issue in getting the token",
-        status: err?.status ?? err?.response?.status,
+        status,
+        errorCode,
         error: err ?? err?.response,
       });
-      return {
-        status: err?.status ?? err?.response?.status,
+      const result = {
+        status,
         error: err ?? err?.response,
+        errorCode,
+        message: isManualRejection
+          ? "CR_SECRET WAS REJECTED. update with current secret and re-initialize the client"
+          : err?.message,
       };
+      if (requested) {
+        this._tokenFailure = { at: Date.now(), result };
+      }
+
+      return (requested && this._unexpiredToken()) || result;
     }
+  }
+
+  private _unexpiredToken() {
+    const last = this._lastToken;
+    return last && Date.now() < last.expiresAt ? last.result : undefined;
   }
 
   public async getAA() {
@@ -370,10 +501,10 @@ class CentralRegistry {
 
   public async verifyToken(token: string) {
     try {
-      const decoded = JWT.decode(token, { complete: true });
+      const decoded = JWT.decode(token, { complete: true })!;
       const keyId = decoded.header.kid;
       const { iss } = decoded.payload as JwtPayload;
-      const res = await this._getPublicKey(iss, keyId);
+      const res = await this._getPublicKey(iss!, keyId!);
       const payload = JWT.verify(token, res.data, {
         algorithms: ["RS256"],
       });
