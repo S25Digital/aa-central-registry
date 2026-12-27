@@ -12,6 +12,7 @@ import { createHash } from "crypto";
 import { HttpStatusCode } from "axios";
 import { is } from "date-fns/locale";
 import { request } from "http";
+import { date } from "typescript-json-decoder";
 
 interface IIOPOptions {
   issuerJwksUrl?: string;
@@ -40,6 +41,14 @@ const TOKEN_RETRY_INTERVAL_MS = 10 * 1000;
 const IOP_JWKS_TTL_MS = 3600 * 1000;
 const IOP_JWKS_REFETCH_MS = 60 * 1000;
 
+export type IopApiKeyResult =
+  | { isVerified: true; senderId: string; payload: JwtPayload }
+  | { isVerified: false; reason: "invalid" | "unavailable"; message: string };
+
+export function isIopToken(payload: Record<string, any> = {}): boolean {
+  return payload.token_use === "iop";
+}
+
 function tokenCacheTtl(expiresIn: number) {
   const ttl = expiresIn > 7200 ? expiresIn - 3600 : expiresIn / 2;
   return Math.max(Math.floor(ttl), 1);
@@ -62,7 +71,7 @@ class CentralRegistry {
   private _tokenFailure?: { at: number; result: any };
   private _lastToken?: { expiresAt: number; result: any };
 
-  private _iopJwks?: { keys: Record<string, any[]>; fetchedAt: number };
+  private _iopJwks?: { keys: Record<string, any>[]; fetchedAt: number };
   private _iopJwksAttemptAt = -Infinity;
   private _iopJwksRequest?: Promise<Record<string, any>[]> | undefined;
 
@@ -358,6 +367,60 @@ class CentralRegistry {
     }
   }
 
+  private _unexpiredToken() {
+    const last = this._lastToken;
+    return last && Date.now() < last.expiresAt ? last.result : undefined;
+  }
+
+  private _iopJwksUrl() {
+    const { issuer, issuerJwksUrl } = this._iop as any;
+
+    return (issuer &&
+      (issuerJwksUrl ?? `${issuer}/protocol/openid-connect/certs`)) as string;
+  }
+
+  private async _fetchIopJwks(url: string) {
+    const startTime = Date.now();
+    this._iopJwksAttemptAt = startTime;
+    try {
+      const res = await this._httpClient.request({ url, method: "GET" });
+      if (!Array.isArray(res.data?.keys)) {
+        return {
+          errorCode: HttpStatusCode.PreconditionFailed,
+          message: "JWKS response has no error keys",
+        };
+      }
+      this._iopJwks = { keys: res.data.keys, fetchedAt: Date.now() };
+    } catch (err: any) {
+      const status = err?.response?.status ?? 0;
+      this._logger.error({
+        message: "Issue in fetching the IOP Issuer Keys",
+        status,
+        error: err?.message,
+      });
+    }
+
+    return this._iopJwks?.keys;
+  }
+
+  private async _getIopJwks(kid?: string) {
+    const url = this._iopJwksUrl();
+    if (!url) return;
+    const cached = this._iopJwks;
+    const now = Date.now();
+    const fresh = cached && now - cached.fetchedAt < IOP_JWKS_TTL_MS;
+    const hasKid = kid === undefined || cached?.keys.some((k) => k.kid === kid);
+    if (fresh && hasKid) return cached.keys;
+    if (now - this._iopJwksAttemptAt < IOP_JWKS_REFETCH_MS) {
+      return cached?.keys;
+    }
+    this._iopJwksRequest ??= this._fetchIopJwks(url).finally(() => {
+      this._iopJwksRequest = undefined;
+    }) as any;
+
+    return this._iopJwksRequest;
+  }
+
   public async getToken() {
     let requested = false;
     try {
@@ -470,11 +533,6 @@ class CentralRegistry {
     }
   }
 
-  private _unexpiredToken() {
-    const last = this._lastToken;
-    return last && Date.now() < last.expiresAt ? last.result : undefined;
-  }
-
   public async getAA() {
     return await this._getEntityInfo(EntityType.AA);
   }
@@ -520,6 +578,119 @@ class CentralRegistry {
         err,
       });
       return Promise.resolve({ isVerified: false });
+    }
+  }
+
+  public async prefetchIopIssuerKeys(): Promise<boolean> {
+    if (!this._iop?.issuer) {
+      this._logger.warn({ message: "IOP_ISSUER is not configured" });
+      return false;
+    }
+
+    return Boolean(await this._getIopJwks());
+  }
+
+  public async verifyIopApiKey(token: string): Promise<IopApiKeyResult> {
+    const { issuer, audience } = this._iop ?? {};
+    let reason: "invalid" | "unavailable" = "invalid";
+    try {
+      if (!issuer) {
+        reason = "unavailable";
+        return {
+          isVerified: false,
+          reason,
+          message: "Issuer is not configured",
+        };
+      }
+      const decoded = JWT.decode(token, { complete: true });
+      const payload = decoded?.payload;
+
+      if (
+        !decoded ||
+        typeof payload !== "object" ||
+        decoded.header.alg !== "RS256"
+      ) {
+        return {
+          isVerified: false,
+          reason,
+          message: "Unsupported API Key",
+        };
+      }
+
+      if (payload.iss !== issuer) {
+        return {
+          isVerified: false,
+          reason,
+          message: "Invalid Issuer",
+        };
+      }
+
+      const kid = decoded.header.kid;
+      if (!kid) {
+        return {
+          isVerified: false,
+          reason,
+          message: "Invalid KID",
+        };
+      }
+
+      const keys = await this._getIopJwks(kid);
+      if (!keys) {
+        reason = "unavailable";
+        return {
+          isVerified: false,
+          reason,
+          message: "keys are not available",
+        };
+      }
+
+      const jwk = keys.find((k) => k.kid === kid && k.kty === "RSA");
+      if (!jwk) {
+        reason = "unavailable";
+        return {
+          isVerified: false,
+          reason,
+          message: "unknown key",
+        };
+      }
+
+      const verified = JWT.verify(token, toPem(jwk.n, jwk.e), {
+        algorithms: ["RS256"],
+        clockTolerance: 60,
+        issuer,
+        ...(audience && { audience }),
+      }) as JwtPayload;
+
+      if (
+        typeof verified !== "object" ||
+        !verified.exp ||
+        !verified.azp ||
+        !isIopToken(verified)
+      ) {
+        return {
+          isVerified: false,
+          reason,
+          message: "not all informtion is avaibale in the JWT Payload",
+        };
+      }
+
+      return {
+        isVerified: true,
+        senderId: verified.azp,
+        payload: verified,
+      };
+    } catch (err: any) {
+      this._logger.error({
+        message: "Issues in IOP key verififcaiton",
+        reason,
+        error: err?.message,
+      });
+
+      return {
+        isVerified: false,
+        reason,
+        message: "Issues in IOP key verififcaiton",
+      };
     }
   }
 }
