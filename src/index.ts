@@ -93,9 +93,9 @@ export default function getCRClient(options = opts): CentralRegistry {
     hardResetSecret: config.resetToken,
     secret: config.secret,
     iop: {
-      issuerJwksUrl: config.issuerJwksUrl,
-      issuer: config.issuer,
-      audience: config.audience
+      issuerJwksUrl: config.iopIssuerJwksURL,
+      issuer: config.iopIssuer,
+      audience: config.iopAudience
     }
   });
 

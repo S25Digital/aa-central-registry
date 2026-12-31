@@ -1,14 +1,11 @@
-import { Axios } from "axios";
+import { AxiosInstance } from "axios";
 import { ICache } from "./cache";
 import CentralRegistry from "./client";
 interface IOptions {
     cache?: ICache;
     loggerLevel?: "debug" | "info" | "error" | "silent";
-    httpClient?: Axios
+    httpClient?: AxiosInstance;
 }
-
+export declare function getRedisCache(url: string): Promise<ICache>;
 export default function getCRClient(options?: IOptions): CentralRegistry;
-export function getRedisCache(url: string): Promise<ICache>;
-
-export * from "./client";
-export * from "./cache";
+export {};

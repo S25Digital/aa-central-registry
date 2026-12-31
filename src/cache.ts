@@ -5,8 +5,9 @@ const nCache = new NodeCache();
 
 export interface ICache {
   set(key: string, value: string, expiry?: number): Promise<boolean>;
-  get(key: string): Promise<string>;
+  get(key: string): Promise<string | undefined | null>;
   remove(key: string): Promise<boolean>;
+  setNX?(key: string, value: string, expiry: number): Promise<boolean>;
 }
 
 export const cache: ICache = {
@@ -45,6 +46,14 @@ export function getRedisCacheObj(client: RedisClientType): ICache {
       try {
         await client.del(key);
         return true;
+      } catch (err) {
+        return false;
+      }
+    },
+    setNX: async (key: string, value: string, expiry: number) => {
+      try {
+        const res = await client.set(key, value, { NX: true, EX: expiry });
+        return res === "OK";
       } catch (err) {
         return false;
       }

@@ -163,7 +163,8 @@ class CentralRegistry {
       await this._cache.set(secretCacheKey, secret, 86400); // set for 1 day
     }
 
-    let secret = this._secret ?? (await this._cache.get(secretCacheKey));
+    let secret: string =
+      this._secret ?? (await this._cache.get(secretCacheKey)) ?? "";
 
     if (!secret) {
       this._logger.debug({
@@ -385,10 +386,8 @@ class CentralRegistry {
     try {
       const res = await this._httpClient.request({ url, method: "GET" });
       if (!Array.isArray(res.data?.keys)) {
-        return {
-          errorCode: HttpStatusCode.PreconditionFailed,
-          message: "JWKS response has no error keys",
-        };
+        this._logger.error({ message: "IOP Issuer JWKS response has no keys" });
+        return this._iopJwks?.keys;
       }
       this._iopJwks = { keys: res.data.keys, fetchedAt: Date.now() };
     } catch (err: any) {
@@ -456,25 +455,25 @@ class CentralRegistry {
 
       if (acquiredLock) {
         requested = true;
-        this._pendingTokenRequest = this._generateToken();
+        this._pendingTokenRequest = this._generateToken().then((res) => ({
+          status: res.status,
+          data: {
+            token: res.data.accessToken,
+            expiry: res.data.expiresIn,
+          },
+        }));
 
         try {
-          const res = await this._pendingTokenRequest;
-          const resData = {
-            status: res.status,
-            data: {
-              token: res.data.accessToken,
-              expiry: res.data.expiresIn,
-            },
-          };
+          const resData = await this._pendingTokenRequest;
+          const expiry = resData.data.expiry ?? 86400;
           await this._cache.set(
             key,
             JSON.stringify(resData),
-            tokenCacheTtl(res.data.expiresIn ?? 86400),
+            tokenCacheTtl(expiry),
           );
           this._tokenFailure = undefined;
           this._lastToken = {
-            expiresAt: Date.now() + (res.data.expiresIn ?? 86400) * 1000,
+            expiresAt: Date.now() + expiry * 1000,
             result: resData,
           };
           return resData;
@@ -486,7 +485,7 @@ class CentralRegistry {
         // return 429 as lock still holds
         return {
           status: HttpStatusCode.TooManyRequests,
-          erorrCode: CR_ERRORCODES.TOKEN_GENERATION_IN_PROGRESS,
+          errorCode: CR_ERRORCODES.TOKEN_GENERATION_IN_PROGRESS,
           error: "Token Generation in progress",
           message: "Another instance is generating token. Retry with backoff",
           retryAfter: 1,

@@ -1,7 +1,7 @@
-import { createHash } from "crypto";
+import { createPublicKey } from "crypto";
 import JWT from "jsonwebtoken";
 
-const privateKey = `-----BEGIN RSA PRIVATE KEY-----
+export const privateKey = `-----BEGIN RSA PRIVATE KEY-----
 MIIEogIBAAKCAQEAkR+r0qH9Po/2VG0Eb8PxTiheNLW1owVjlYHxtLwN39FFxSKA
 f7XmEqUOOwuYjzf2J6esEdQ01aEOKJ+G13CKVRNNBl2LrZGeF4XmbfmIxuZdkcHh
 jjrtBz6sCMEIzLax0AzLZEUMrnOV7Qc2lDgJvNl8S9Pvxut1TvgYTE0uNvl52LiD
@@ -47,6 +47,45 @@ export const signedToken = JWT.sign(
   { algorithm: "RS256", keyid: "test" },
 );
 
-export const issKey = createHash("sha256")
-  .update("http://api.example")
-  .digest("hex");
+export const IOP_ISSUER = "http://iop.example";
+export const IOP_AUDIENCE = "aa-central-registry";
+export const IOP_JWKS_PATH = "/protocol/openid-connect/certs";
+
+export const jwks = {
+  keys: [
+    {
+      ...createPublicKey(publicKey).export({ format: "jwk" }),
+      kid: "test",
+      alg: "RS256",
+      use: "sig",
+    },
+  ],
+};
+
+export function signIopToken(
+  claims: Record<string, unknown> = {},
+  options: { withKid?: boolean } = {},
+) {
+  const now = Math.floor(Date.now() / 1000);
+  return JWT.sign(
+    {
+      token_use: "iop",
+      azp: "sender-1",
+      iss: IOP_ISSUER,
+      aud: IOP_AUDIENCE,
+      exp: now + 300,
+      ...claims,
+    },
+    privateKey,
+    {
+      algorithm: "RS256",
+      ...(options.withKid === false ? {} : { keyid: "test" }),
+    },
+  );
+}
+
+export function withPayload(token: string, payload: object) {
+  const [header, , signature] = token.split(".");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return [header, body, signature].join(".");
+}

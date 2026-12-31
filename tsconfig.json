@@ -13,6 +13,8 @@
     "declaration": true,
     "emitDeclarationOnly": true,
     "declarationDir": "types",
+    "rootDir": "src",
+    "ignoreDeprecations": "6.0",
     "resolveJsonModule": true,
     "forceConsistentCasingInFileNames": true,
     "incremental": true,
